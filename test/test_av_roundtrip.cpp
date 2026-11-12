@@ -55,7 +55,7 @@ int main()
 
     const auto vraw = read_file("/tmp/test_h264_aud.h264");
     const auto araw = read_file("/tmp/test.aac");
-    if (vraw.empty() || araw.empty()) { std::printf("跳过\n"); return 0; }
+    if (vraw.empty() || araw.empty()) { std::printf("跳过\n"); return 77; }   // CTest SKIP_RETURN_CODE
 
     const auto aframes = strip_adts(araw);
     std::error_code ec;

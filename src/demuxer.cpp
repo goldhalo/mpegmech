@@ -33,8 +33,14 @@ namespace mpegmech {
 
 namespace {
 
-/// 自动嗅探需要的字节数：TS 要连续 3 个 0x47（间隔 188），至少 564 字节。
-constexpr std::size_t kSniffBytes = 1024;
+/// 自动嗅探的滑动窗口：与 sniffContainer 的扫描上限一致。PS 只在关键帧
+/// 前发 PackHeader，大 GOP 流中途接入时第一个窗口里可能没有 BA ——
+/// 窗口向后滑动继续等，不能立即判"不是 PS/TS"。
+constexpr std::size_t kSniffWindow = 64 * 1024;
+
+/// 嗅探累计放弃上限：喂入这么多字节还认不出来，才认定不是 PS/TS，
+/// 返回 unsupported_container（垃圾流的缓冲代价有界）。
+constexpr std::size_t kSniffGiveUpBytes = 1024 * 1024;
 
 std::size_t startcode_len(const std::uint8_t* p, std::size_t avail) noexcept
 {
@@ -122,13 +128,13 @@ bool looks_key(Codec codec, const std::uint8_t* p, std::size_t len) noexcept
                 const std::uint8_t t = (p[i + 3] >> 1) & 0x3F;
                 if (t >= 16 && t <= 21) { return true; }            // BLA..CRA
             } else if (codec == Codec::h266) {
-                // H.266 的 NAL header 是 2 字节：type 占 bits 1..5
-                // （与 H.265 同位），IDR_W_RADL=7 / IDR_N_LP=8 / CRA=9 /
-                // GDR=10 / RSV_IRAP_11=11 —— 都是"可以起播"的帧。
-                if (i + 4 < len) {
-                    const std::uint8_t t = static_cast<std::uint8_t>((p[i + 4] >> 3) & 0x1F);
-                    if (t >= 7 && t <= 11) { return true; }
-                }
+                // H.266 的 NAL header 是 2 字节：forbidden(1)+reserved(1)+
+                // type(5)+layer_id 高位(1) —— type 在**第 1 字节**的 bits 5..1
+                // （(b0>>1)&0x1F，与 H.265 同移位、只取 5 位）。以前读的是
+                // 第 2 字节（layer_id/temporal_id），关键帧标志基本随机。
+                // IDR_W_RADL=7 / IDR_N_LP=8 / CRA=9 / GDR=10 / RSV_IRAP_11=11。
+                const std::uint8_t t = static_cast<std::uint8_t>((p[i + 3] >> 1) & 0x1F);
+                if (t >= 7 && t <= 11) { return true; }
             }
         }
     }
@@ -172,6 +178,9 @@ public:
 
     bool failed = false;
     std::error_code fail_ec;
+
+    /// 嗅探期间累计喂入的字节数（达到 kSniffGiveUpBytes 才放弃）。
+    std::uint64_t sniff_bytes = 0;
 
     // ---- 辅助 ----
 
@@ -259,6 +268,9 @@ public:
                     } else if (codec == Codec::h265) {
                         const std::uint8_t t = (payload[i+3] >> 1) & 0x3F;
                         if (t >= 16 && t <= 21) { fi.flags = fi.flags | FrameFlag::key; break; }
+                    } else if (codec == Codec::h266) {
+                        const std::uint8_t t = (payload[i+3] >> 1) & 0x1F;
+                        if (t >= 7 && t <= 11) { fi.flags = fi.flags | FrameFlag::key; break; }
                     }
                 }
             }
@@ -382,8 +394,14 @@ public:
                     if (step == 0) {
                         const int idx = (h[2] >> 2) & 0x0F;
                         const int rate = (idx < 13) ? kAdtsSamplingRate[idx] : 0;
+                        // ★ 一条 ADTS 帧可能带 n+1 个 raw block，PTS 应按
+                        //   (n+1)*1024 样本步进（以前恒按 1024）。
+                        const int nblk = (h[6] & 0x03) + 1;
+                        // idx 13/14 是保留值、15 是 escape（24-bit 显式频率，
+                        // ffmpeg 也直接拒收）：采样率未知时无法步进，保持同
+                        // PTS —— 诚实优于瞎猜。
                         step = (rate > 0)
-                                   ? static_cast<std::int64_t>(1024) * kClockHz / rate
+                                   ? static_cast<std::int64_t>(1024) * nblk * kClockHz / rate
                                    : 0;
                     }
                     if (flen > cfg.max_frame_bytes) { ++ts_frame_errors; }
@@ -474,25 +492,28 @@ public:
         if (detected == Container::unknown) {
             // 攒够嗅探窗口再判。PS 的判据只要 4 字节（00 00 01 BA），
             // 所以短流也能一次定下来；TS 要 564 字节，不足就继续等。
-            // 攒到 kSniffBytes 还认不出来，就按 PS 兜底（PS 的 PackHeader
-            // 一定在起始处，认不出来通常意味着调用方给的压根不是 PS/TS，
-            // 这时按 PS 试一遍更容易在统计里看到痕迹）。
             if (!data.empty()) {
                 in.insert(in.end(), data.begin(), data.end());
+                sniff_bytes += data.size();
             }
-
+        
             detected = sniffContainer(span<const std::uint8_t>(in.data(), in.size()));
             if (detected == Container::unknown) {
-                if (in.size() < kSniffBytes) { return {}; }
-                // ★ 攒够了还认不出来 = 既不是 PS 也不是 TS。
-                //
-                //   以前这里强制按 PS 处理，于是 `container()` 谎报成 ps，
-                //   错误里永远只有 bytes_skipped 慢慢涨 —— 调用方完全不知道
-                //   自己喂进来的根本不是这两种容器（`unsupported_container`
-                //   这个错误码对 Demuxer 从不返回）。
-                //
-                // ★ 清空嗅探窗口：否则调用方继续 feed 时，每次都会把新数据
-                //   追加进 in 再返回同一个错误，缓冲随喂入量无界增长。
+                // ★ 滑动窗口：只保留最近 kSniffWindow 字节，让晚到的 BA
+                //   仍能进入扫描窗口（sniffContainer 只扫前 64 KiB）。
+                //   PS 只在关键帧前发 PackHeader，大 GOP 流中途接入时前
+                //   1024 字节里可能没有 BA —— 以前在这里硬失败，对一条
+                //   合法 PS 流反复报 unsupported_container。丢弃的字节
+                //   诚实计入 bytes_skipped（以前 in.clear() 无痕丢弃）。
+                if (in.size() > kSniffWindow) {
+                    const std::size_t drop = in.size() - kSniffWindow;
+                    stats.bytes_skipped += drop;
+                    in.erase(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(drop));
+                }
+                if (sniff_bytes < kSniffGiveUpBytes) { return {}; }
+                // 累计达到放弃上限还认不出来 = 既不是 PS 也不是 TS。
+                // 清空嗅探窗口：否则调用方继续 feed 时缓冲随喂入量无界增长。
+                stats.bytes_skipped += in.size();
                 in.clear();
                 scan = 0;
                 return make_error_code(MpegErrc::unsupported_container);
@@ -572,18 +593,20 @@ public:
 
             const std::uint8_t code = in[code_at];
 
-            // ---- PackHeader (0xBA)：14 字节固定 ----
+            // ---- PackHeader (0xBA)：MPEG-2 14 字节 / MPEG-1 12 字节 ----
             if (code == 0xBA) {
                 if (state == State::searching) { state = State::synced; }
-                // PackHeader 总长 14 字节（4 字节起始码 + 10 字节字段），
-                // code_at 指向 BA，所以从 scan 起的跳转量是 14 = sc + 11。
-                //
-                // 以前写成 sc + 15 / code_at + 15（比正确值多 4 字节）：
-                // 紧随 PackHeader 的 PES 会被跳过 4 字节，整帧静默丢失。
-                // 本库自己产生的流因为后面跟着 SystemHeader + PSM，
-                // 多跳的 4 字节落进 SystemHeader 字段区，才"碰巧"没事。
-                if (avail < sc + 11) { break; }
-                scan = code_at + 11;                     // 跳过整个 pack header（14 字节）
+                // ★ MPEG-1 兼容：MPEG-2 pack header 是 4 字节起始码 + 10 字节
+                //   字段 = 14；MPEG-1 只有 4 + 8 = 12。判别法：第一个字段字节
+                //   高 4 位 MPEG-1 是 '0010'（0x2X）、MPEG-2 是 '01xx'。
+                //   以前无条件跳 14 字节：MPEG-1 流多跳的 2 字节吃掉下一个
+                //   起始码的 00 00，每个 pack 后的第一条 PES 丢失 —— 典型
+                //   MPEG-1 流一包一 PES，等于整条流解不出帧。
+                if (avail < sc + 2) { break; }   // 第一个字段字节还没到
+                const bool mpeg1 = (in[code_at + 1] & 0xF0) == 0x20;
+                const std::size_t fields = mpeg1 ? 8u : 10u;
+                if (avail < sc + 1 + fields) { break; }
+                scan = code_at + 1 + fields;
                 continue;
             }
 
@@ -763,11 +786,35 @@ public:
 
         // 不吐残缺帧（emit_partial_on_flush=false 时的行为）
         if (cfg.emit_partial_on_flush && scan < in.size()) {
+            // ★ 残帧可能是一条未完成的 PES：scan 正指向它的起始码，原样
+            //   吐出会把 PES 头字节（00 00 01 E0 len flags PTS…）混进 ES
+            //   载荷，下游当 ES 解码必错。跳过完整的 PES 头再吐；头本身
+            //   不完整则只丢不吐。
+            std::size_t at = scan;
             // 残帧按"已知的第一条流"标注：硬编码 0xE0 会把纯音频流错标成
-            // 视频（codec 也会被兜底猜成 H.264）。
-            const std::uint8_t ps_sid = streams.empty() ? 0xE0 : streams.begin()->first;
-            emit_frame(ps_sid, in.data() + scan, in.size() - scan,
-                       kNoTimestamp, kNoTimestamp, true);
+            // 视频；能认出 PES 起始码时用它的 stream_id 更准。
+            std::uint8_t ps_sid = streams.empty() ? 0xE0 : streams.begin()->first;
+            const std::size_t sc = startcode_len(in.data() + at, in.size() - at);
+            if (sc > 0 && at + sc < in.size()) {
+                const std::uint8_t code = in[at + sc];
+                const bool is_pes = (code == 0xBD) ||
+                                    (code >= 0xC0 && code <= 0xDF) ||
+                                    (code >= 0xE0 && code <= 0xEF);
+                if (is_pes) {
+                    ps_sid = code;
+                    if (in.size() - at < sc + 6) {
+                        at = in.size();      // 头不完整：丢
+                    } else {
+                        const std::uint8_t hdr_len = in[at + sc + 5];
+                        const std::size_t hdr_end = at + sc + 6 + hdr_len;
+                        at = (hdr_end <= in.size()) ? hdr_end : in.size();
+                    }
+                }
+            }
+            if (at < in.size()) {
+                emit_frame(ps_sid, in.data() + at, in.size() - at,
+                           kNoTimestamp, kNoTimestamp, true);
+            }
         }
         in.clear();
         scan  = 0;
@@ -826,6 +873,7 @@ void Demuxer::reset() noexcept
     impl_->ts_pid_to_id.clear();
     impl_->ts_frame_errors = 0;
     impl_->detected = impl_->cfg.container;   // 明确指定的保留，自动嗅探的重来
+    impl_->sniff_bytes = 0;
     impl_->stats = DemuxStats{};
     impl_->failed = false;
     impl_->fail_ec.clear();

@@ -158,6 +158,48 @@ int main()
         }
     }
 
+    // ---- 6. 超长拒收后头部不得滞留缓冲（m5）----
+    //  以前先写 pack/system/PSM 再查超长：拒收返回后这些头留在 buf，
+    //  下一次关键帧 write 会输出连续两套 pack header。
+    {
+        Run r;
+        MuxerConfig mc;
+        mc.container = Container::ps;
+        auto mx = Muxer::create(mc, [&r](span<const std::uint8_t> d) {
+            r.called = true;
+            r.out.insert(r.out.end(), d.begin(), d.end());
+        }, r.ec);
+        EXPECT(mx != nullptr, "PS 复用器创建");
+        if (mx) {
+            StreamConfig sc;
+            sc.codec = Codec::h264;
+            const auto sid = mx->addStream(sc, r.ec);
+            EXPECT(sid.has_value(), "addStream");
+
+            std::vector<std::uint8_t> big(kMaxPayload + 1, 0x5A);
+            const auto e1 = mx->write(*sid, FrameFlag::key, 0, 0,
+                                      span<const std::uint8_t>(big.data(), big.size()));
+            EXPECT(e1 == make_error_code(MpegErrc::invalid_argument), "超长应被拒");
+            EXPECT(!r.called, "拒收时不该交出任何字节");
+
+            std::vector<std::uint8_t> small(1000, 0x5A);
+            small[0] = 0x00; small[1] = 0x00; small[2] = 0x00; small[3] = 0x01; small[4] = 0x65;
+            const auto e2 = mx->write(*sid, FrameFlag::key, 3000, 3000,
+                                      span<const std::uint8_t>(small.data(), small.size()));
+            EXPECT(!e2, "后续正常帧应成功");
+            mx->flush();
+
+            int packs = 0;
+            for (std::size_t i = 0; i + 4 <= r.out.size(); ++i) {
+                if (r.out[i] == 0 && r.out[i + 1] == 0 && r.out[i + 2] == 1 &&
+                    r.out[i + 3] == 0xBA) {
+                    ++packs;
+                }
+            }
+            EXPECT(packs == 1, "拒收后不得滞留 pack header（曾输出连续两套）");
+        }
+    }
+
     if (g_fail == 0) {
         std::printf("PASS（0 个失败）\n");
         return 0;

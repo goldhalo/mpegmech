@@ -61,9 +61,10 @@ struct StreamConfig {
     span<const std::uint8_t> extradata{};
 
     /// AAC 是否需要本库补 ADTS 头。
-    ///   true  = 调用方给裸 AAC（无 ADTS），库加 7 字节头后入 PES（PS 常用）；
+    ///   true  = 调用方给裸 AAC（无 ADTS），库加 7 字节头后入 PES；
     ///   false = 调用方给的已是 ADTS，库原样透传。
-    /// TS 场景恒按 false（TS 里的 AAC 必须带 ADTS）。
+    /// PS 与 TS **都适用**：TS 里的 AAC 同样必须带 ADTS，调用方给裸 AAC
+    /// 时一样要设 true（以前文档写"TS 场景恒按 false"，与实现不符）。
     bool add_adts = false;
 };
 
@@ -122,7 +123,6 @@ struct MuxStats {
     std::uint64_t bytes_out    = 0;  ///< 回调交出的总字节
     std::uint64_t packets_out  = 0;  ///< TS: 188 字节包数；PS: 写出的 PES 数
     std::uint64_t psi_sent     = 0;  ///< PAT/PMT 发送次数（PS: PSM 次数）
-    /// PCR 插入次数。**恒为 0**（PCR 未实现）。
     /// PS 下因单帧超过 PES 长度上限（65535）被拒的帧数。
     ///
     /// @note 这类帧**不可能**用 PS 表达（PES_packet_length 是 16 位，而 PS 没有
@@ -145,10 +145,10 @@ struct MuxStats {
 ///     ec);
 ///
 /// StreamConfig sc; sc.codec = Codec::h264;
-/// int sid = -1;
-/// std::error_code ec2 = mx->addStream(sc, sid);   // sid 由库分配
+/// auto sid = mx->addStream(sc, ec);   // 成功返回库内流索引，失败 nullopt
+/// if (!sid) { /* ec 说明原因 */ }
 ///
-/// mx->write(sid, FrameFlag::key, pts, dts, annexb_frame);      // 一帧一次
+/// mx->write(*sid, FrameFlag::key, pts, dts, annexb_frame);     // 一帧一次
 /// ```
 ///
 /// @note 本类不可拷贝。**非线程安全**：同一对象的 write/addStream 必须在同一线程调用。

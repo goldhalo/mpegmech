@@ -184,6 +184,134 @@ void test_invalid_config()
     EXPECT(EsSplitter::create(cfg, ec) == nullptr, "非 H26x 应被拒");
 }
 
+// -----------------------------------------------------------------------------
+// 6. C1 回归：H.265 NAL 头跨 feed 边界（自包含，不依赖素材）
+// -----------------------------------------------------------------------------
+namespace {
+
+/// 按指定切点喂入，收集每帧字节。cuts 为空 = 一次喂完。
+std::vector<std::vector<std::uint8_t>> collect_frames(
+    const std::vector<std::uint8_t>& raw, Codec codec,
+    const std::vector<std::size_t>& cuts)
+{
+    EsSplitter::Config cfg;
+    cfg.codec = codec;
+    std::error_code ec;
+    auto sp = EsSplitter::create(cfg, ec);
+    std::vector<std::vector<std::uint8_t>> frames;
+    if (!sp) { return frames; }
+    auto cb = [&frames](span<const std::uint8_t> f) {
+        frames.emplace_back(f.begin(), f.end());
+    };
+    if (cuts.empty()) {
+        sp->feed(span<const std::uint8_t>(raw.data(), raw.size()), cb);
+    } else {
+        std::size_t prev = 0;
+        for (std::size_t c : cuts) {
+            if (c > prev && c <= raw.size()) {
+                sp->feed(span<const std::uint8_t>(raw.data() + prev, c - prev), cb);
+                prev = c;
+            }
+        }
+        if (prev < raw.size()) {
+            sp->feed(span<const std::uint8_t>(raw.data() + prev, raw.size() - prev), cb);
+        }
+    }
+    sp->flush(cb);
+    return frames;
+}
+
+/// 构造无 AUD 的 H.265 小流：3 帧，第 2 帧含 2 个 slice。
+/// NAL 头 2 字节：type=19（IDR_W_RADL）→ byte0=0x26、byte1=0x01；
+/// payload 首 bit = first_slice_segment_in_pic_flag。
+std::vector<std::uint8_t> make_h265_stream()
+{
+    std::vector<std::uint8_t> s;
+    auto nal = [&s](std::uint8_t first_flag, std::uint8_t fill) {
+        s.insert(s.end(), {0x00, 0x00, 0x00, 0x01, 0x26, 0x01});
+        s.push_back(first_flag);
+        s.insert(s.end(), 4, fill);
+    };
+    nal(0x80, 0x11);   // 帧 1：第一片
+    nal(0x80, 0x22);   // 帧 2：第一片
+    nal(0x00, 0x33);   // 帧 2：后续片（vcl_more，不得切出新帧）
+    nal(0x80, 0x44);   // 帧 3：第一片
+    return s;
+}
+
+} // namespace
+
+void test_h265_split_invariance_selfcontained()
+{
+    const auto raw = make_h265_stream();
+    const auto base = collect_frames(raw, Codec::h265, {});
+    EXPECT(base.size() == 3, "H265 应切出 3 帧（第 2 帧含 2 片）");
+
+    // 固定块长（1 字节会逐字节走过所有边界）
+    for (std::size_t chunk : {std::size_t(1), std::size_t(3), std::size_t(4),
+                              std::size_t(5), std::size_t(7)}) {
+        std::vector<std::size_t> cuts;
+        for (std::size_t off = chunk; off < raw.size(); off += chunk) {
+            cuts.push_back(off);
+        }
+        const auto got = collect_frames(raw, Codec::h265, cuts);
+        EXPECT(got == base, "H265 固定块长应与整块一致");
+    }
+    // 穷举单切点：覆盖 C1 的"起始码后恰好 1 字节"边界（曾下溢越界读）
+    for (std::size_t cut = 1; cut < raw.size(); ++cut) {
+        const auto got = collect_frames(raw, Codec::h265, {cut});
+        EXPECT(got == base, "H265 任意单切点应与整块一致（C1）");
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 7. m8：flush 不得把未同步的垃圾当帧吐出
+// -----------------------------------------------------------------------------
+void test_flush_garbage_not_emitted()
+{
+    EsSplitter::Config cfg;
+    cfg.codec = Codec::h264;
+    std::error_code ec;
+    auto sp = EsSplitter::create(cfg, ec);
+    EXPECT(sp != nullptr, "创建");
+    if (!sp) { return; }
+    std::size_t frames = 0;
+    auto cb = [&frames](span<const std::uint8_t>) { ++frames; };
+    const std::vector<std::uint8_t> junk(100, 0x5A);   // 没有任何起始码
+    sp->feed(span<const std::uint8_t>(junk.data(), junk.size()), cb);
+    sp->flush(cb);
+    EXPECT(frames == 0, "无起始码的垃圾不得在 flush 时当帧吐出");
+    EXPECT(sp->stats().dropped_leading_bytes == 100, "垃圾应计入丢弃残片");
+}
+
+// -----------------------------------------------------------------------------
+// 8. drop_leading_partial=false：残片要当帧开头交出去（头文件契约）
+// -----------------------------------------------------------------------------
+void test_leading_partial_kept_when_configured()
+{
+    EsSplitter::Config cfg;
+    cfg.codec = Codec::h264;
+    cfg.drop_leading_partial = false;
+    std::error_code ec;
+    auto sp = EsSplitter::create(cfg, ec);
+    EXPECT(sp != nullptr, "创建");
+    if (!sp) { return; }
+    std::vector<std::vector<std::uint8_t>> frames;
+    auto cb = [&frames](span<const std::uint8_t> f) {
+        frames.emplace_back(f.begin(), f.end());
+    };
+    // 3 字节残片 + 一个完整 H.264 IDR 帧（first_mb=0 → payload 首字节 0x80）
+    const std::vector<std::uint8_t> raw = {0xAA, 0xBB, 0xCC,
+                                           0x00, 0x00, 0x00, 0x01, 0x65, 0x80, 0x11, 0x22};
+    sp->feed(span<const std::uint8_t>(raw.data(), raw.size()), cb);
+    sp->flush(cb);
+    EXPECT(frames.size() == 1, "应切出 1 帧");
+    if (frames.size() == 1) {
+        EXPECT(frames[0] == raw,
+               "drop_leading_partial=false 时残片应包含在帧开头（曾丢弃）");
+    }
+}
+
 int main()
 {
     std::printf("=== EsSplitter 测试 ===\n");
@@ -193,6 +321,9 @@ int main()
     test_leading_partial_dropped();
     test_h265();
     test_invalid_config();
+    test_h265_split_invariance_selfcontained();
+    test_flush_garbage_not_emitted();
+    test_leading_partial_kept_when_configured();
 
     std::printf("\n%s（%d 个失败）\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;

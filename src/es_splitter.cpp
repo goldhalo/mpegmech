@@ -244,15 +244,20 @@ public:
             }
 
             const std::size_t nal_at = i + sc;
-            if (nal_at >= in.size()) {
-                break;                      // 起始码之后还没数据
-            }
 
             // H.264 的 NAL 头 1 字节，slice header 紧跟其后；H.265 的 NAL
             // 头是 **2 字节**（forbidden+type / layer_id+temporal_id），slice
             // segment header 在 +2。以前统一 +1：H.265 的 first_slice 标志
             // 读到了 NAL 头第 2 字节（几乎恒 0），无 AUD 的流永远切不出新帧。
             const std::size_t nal_hdr = (cfg.codec == Codec::h265) ? 2 : 1;
+            // ★ NAL 头（及第一个 payload 字节）没收全就等下一块：
+            //   以前只查 nal_at >= in.size()，H.265 起始码后恰好 1 字节时
+            //   in.size()-nal_at-2 下溢成 SIZE_MAX，classify 越界读（C1）。
+            //   多等 1 个 payload 字节还避免了 avail==0 时把 VCL 保守当
+            //   vcl_first —— 那会把 vcl_more 误切成新帧，破坏切分不变性。
+            if (nal_at + nal_hdr + 1 > in.size()) {
+                break;
+            }
             const NalKind kind = classify(in[nal_at], cfg.codec,
                                           in.data() + nal_at + nal_hdr,
                                           in.size() - nal_at - nal_hdr);
@@ -278,7 +283,9 @@ public:
                     stats.dropped_leading_bytes += i;
                 }
                 dropped_leading = true;
-                frame_start = i;
+                // drop_leading_partial=false 时残片要当帧开头交出去（头文件
+                // 契约），frame_start 留在 0；默认 true 才从起始码处开始。
+                frame_start = cfg.drop_leading_partial ? i : 0;
             } else if (frame_has_vcl) {
                 // ★ 关键判据：只有**当前帧已经出现过 VCL**时，新来的
                 //   AUD / vcl_first / SPS-PPS 才意味着"上一帧结束"。
@@ -312,7 +319,13 @@ public:
 
     std::error_code flush(const FrameCallback& on_frame)
     {
-        emit(in.size(), on_frame);
+        if (!dropped_leading) {
+            // 从未同步到合法帧起点：整段都是开头残片/垃圾，不能当帧吐出
+            // （契约：丢弃第一个合法起始码之前的残片），只计数。
+            stats.dropped_leading_bytes += in.size();
+        } else {
+            emit(in.size(), on_frame);
+        }
         in.clear();
         frame_start = 0;
         scan_pos    = 0;

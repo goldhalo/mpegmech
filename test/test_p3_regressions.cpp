@@ -199,7 +199,7 @@ void test_psm_good_crc_accepted()
 }
 
 // ---------------------------------------------------------------------------
-// T12：SystemHeader 位布局（45 位固定头 + 24 位/流）
+// T12：SystemHeader 位布局（48 位固定头 + 24 位/流）
 // ---------------------------------------------------------------------------
 void test_system_header_layout()
 {
@@ -243,6 +243,12 @@ void test_system_header_layout()
     EXPECT(br.get(audio, 6) && audio == 1, "audio_bound == 1");
     EXPECT(br.get(fixed, 1) && fixed == 1, "fixed_flag");
     EXPECT(br.get(csps, 1) && csps == 0, "CSPS_flag");
+    // ★ CSPS_flag 之后还有 3 位（旧实现漏了，本用例曾按错误的 45 位布局
+    //   断言"通过"，把 bug 固化成了回归基准 —— 现按 ISO 13818-1 的 48 位修正）。
+    std::uint32_t alock = 0, vlock = 0, marker3 = 0;
+    EXPECT(br.get(alock, 1) && alock == 1, "system_audio_lock_flag");
+    EXPECT(br.get(vlock, 1) && vlock == 1, "system_video_lock_flag");
+    EXPECT(br.get(marker3, 1) && marker3 == 1, "第三个 marker_bit");
     EXPECT(br.get(video, 5) && video == 1, "video_bound == 1");
     EXPECT(br.get(restr, 1) && restr == 1, "packet_rate_restriction_flag");
     EXPECT(br.get(reserved, 7) && reserved == 0x7F, "reserved_bits 全 1");
@@ -369,6 +375,186 @@ void test_ps_streamid_exhausted()
     EXPECT(ec == MpegErrc::capacity_exceeded, "应返回 capacity_exceeded");
 }
 
+// ---------------------------------------------------------------------------
+// T15：PackHeader 位级布局（SCR / SCR_extension / mux_rate）
+//      旧实现 mux_rate 首字节错位（声明值约减半）、SCR_extension=384 超范围。
+// ---------------------------------------------------------------------------
+void test_pack_header_layout()
+{
+    const std::int64_t  scr  = 0x123456789;   // 33 bit
+    const std::uint32_t rate = 4000000;       // 22 bit（0x3D0900）
+    std::vector<std::uint8_t> ph;
+    detail::build_pack_header(ph, scr, rate);
+    EXPECT(ph.size() == 14, "MPEG-2 pack header 14 字节");
+    if (ph.size() < 14) { return; }
+    EXPECT(ph[0] == 0 && ph[1] == 0 && ph[2] == 1 && ph[3] == 0xBA, "起始码");
+
+    const std::uint8_t b0 = ph[4], b1 = ph[5], b2 = ph[6], b3 = ph[7],
+                       b4 = ph[8], b5 = ph[9];
+    EXPECT((b0 & 0xC0) == 0x40, "'01' 标志");
+    EXPECT((b0 & 0x04) && (b2 & 0x04) && (b4 & 0x04) && (b5 & 0x01),
+           "各 marker_bit");
+    const std::uint64_t got_scr =
+        (static_cast<std::uint64_t>((b0 >> 3) & 0x07) << 30) |
+        (static_cast<std::uint64_t>(b0 & 0x03) << 28) |
+        (static_cast<std::uint64_t>(b1) << 20) |
+        (static_cast<std::uint64_t>((b2 >> 3) & 0x1F) << 15) |
+        (static_cast<std::uint64_t>(b2 & 0x03) << 13) |
+        (static_cast<std::uint64_t>(b3) << 5) |
+        (static_cast<std::uint64_t>((b4 >> 3) & 0x1F));
+    EXPECT(got_scr == static_cast<std::uint64_t>(scr), "SCR 位级往返");
+    const std::uint32_t ext =
+        (static_cast<std::uint32_t>(b4 & 0x03) << 7) | (b5 >> 1);
+    EXPECT(ext == 0, "SCR_extension 应为 0（曾写 384，超出 0..299）");
+
+    const std::uint32_t got_rate =
+        (static_cast<std::uint32_t>(ph[10] >> 1) << 15) |
+        (static_cast<std::uint32_t>(ph[11]) << 7) |
+        (static_cast<std::uint32_t>(ph[12] >> 1));
+    EXPECT(got_rate == rate, "mux_rate 位级往返（曾首字节错位约减半）");
+    EXPECT((ph[10] & 0x01) == 1 && (ph[12] & 0x01) == 1, "mux_rate marker_bit");
+    EXPECT(ph[13] == 0xF8, "pack_stuffing_length = 0");
+}
+
+// ---------------------------------------------------------------------------
+// T16：kNoTimestamp 不得被编码成假 PTS（旧实现写成 0x1FFFFFFFF）
+// ---------------------------------------------------------------------------
+void test_no_timestamp_not_faked()
+{
+    for (const Container c : {Container::ps, Container::ts}) {
+        MuxerConfig mc;
+        mc.container = c;
+        std::vector<std::uint8_t> out;
+        std::error_code ec;
+        auto mx = Muxer::create(mc, [&out](span<const std::uint8_t> d) {
+            out.insert(out.end(), d.begin(), d.end());
+        }, ec);
+        if (!mx) { EXPECT(false, "复用器创建"); return; }
+        StreamConfig sc;
+        sc.codec = Codec::h264;
+        const auto sid = mx->addStream(sc, ec);
+        if (!sid) { EXPECT(false, "addStream"); return; }
+
+        EXPECT(!mx->write(*sid, FrameFlag::key, 90000, 90000,
+                          span<const std::uint8_t>(kFrame264, sizeof kFrame264)),
+               "首帧（带 PTS）");
+        // 无时间戳帧：不得报单调性错，也不得写出假 PTS
+        EXPECT(!mx->write(*sid, FrameFlag::none, kNoTimestamp, kNoTimestamp,
+                          span<const std::uint8_t>(kFrame264, sizeof kFrame264)),
+               "kNoTimestamp 帧应当成功");
+        mx->flush();
+
+        DemuxerConfig dc;
+        dc.container = c;
+        std::vector<std::int64_t> pts_list;
+        auto dx = Demuxer::create(dc, [&](const FrameInfo& fi, span<const std::uint8_t>) {
+            pts_list.push_back(fi.pts);
+        }, nullptr, ec);
+        if (!dx) { EXPECT(false, "解封装器创建"); return; }
+        dx->feed(span<const std::uint8_t>(out.data(), out.size()));
+        dx->flush();
+        EXPECT(pts_list.size() == 2, "应解出 2 帧");
+        if (pts_list.size() == 2) {
+            EXPECT(pts_list[0] == 90000, "首帧 PTS 正确");
+            EXPECT(pts_list[1] == kNoTimestamp,
+                   "kNoTimestamp 不得被编码成假 PTS（曾为 0x1FFFFFFFF）");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T17：addStream 显式 ID 范围校验 + 自动 PID 避开 PMT
+// ---------------------------------------------------------------------------
+void test_addstream_id_validation()
+{
+    std::error_code ec;
+    // PS：非法 stream_id（0xBA 会让 PES 起始码变成 pack header）
+    {
+        MuxerConfig mc;
+        mc.container = Container::ps;
+        auto mx = Muxer::create(mc, [](span<const std::uint8_t>) {}, ec);
+        if (!mx) { EXPECT(false, "PS 复用器创建"); return; }
+        StreamConfig sc;
+        sc.codec = Codec::h264;
+        sc.stream_id = 0xBA;
+        EXPECT(!mx->addStream(sc, ec).has_value(), "stream_id=0xBA 应被拒");
+        EXPECT(ec == MpegErrc::invalid_argument, "返回 invalid_argument");
+        sc.stream_id = 0xBD;   // private_stream_1 合法
+        EXPECT(mx->addStream(sc, ec).has_value(), "stream_id=0xBD 应合法");
+    }
+    // TS：显式 PID 范围 + 自动分配避开 pmt_pid
+    {
+        MuxerConfig mc;
+        mc.container = Container::ts;
+        mc.pmt_pid   = 0x0100;   // 故意设到视频自动分配段
+        std::vector<std::uint8_t> out;
+        auto mx = Muxer::create(mc, [&out](span<const std::uint8_t> d) {
+            out.insert(out.end(), d.begin(), d.end());
+        }, ec);
+        if (!mx) { EXPECT(false, "TS 复用器创建"); return; }
+        StreamConfig sc;
+        sc.codec = Codec::h264;
+        sc.pid = 0x0001;   // 0x0000 是自动分配哨兵，用保留值 0x0001（CAT）测范围
+        EXPECT(!mx->addStream(sc, ec).has_value(), "pid=0x0001（保留）应被拒");
+        sc.pid = 0x1FFF;
+        EXPECT(!mx->addStream(sc, ec).has_value(), "pid=0x1FFF（NULL）应被拒");
+        sc.pid = 0x0100;
+        EXPECT(!mx->addStream(sc, ec).has_value(), "pid 与 PMT 撞车应被拒");
+        sc.pid = 0;   // 自动：必须避开 pmt_pid=0x0100
+        const auto sid = mx->addStream(sc, ec);
+        EXPECT(sid.has_value(), "自动分配应成功");
+        if (!sid) { return; }
+        mx->write(*sid, FrameFlag::key, 0, 0,
+                  span<const std::uint8_t>(kFrame264, sizeof kFrame264));
+        mx->flush();
+
+        detail::TsDemuxer ts;
+        std::vector<detail::TsDemuxer::Frame> frames;
+        ts.feed(out.data(), out.size(), frames);
+        EXPECT(ts.streams().size() == 1u && ts.streams()[0].pid == 0x0101,
+               "自动 PID 应避开 PMT（0x0100 → 0x0101）");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T18：PCR 未实现期间 PMT 的 PCR_PID 必须是 0x1FFF（无 PCR）
+// ---------------------------------------------------------------------------
+void test_pmt_pcr_pid_is_null()
+{
+    MuxerConfig mc;
+    mc.container = Container::ts;
+    std::vector<std::uint8_t> out;
+    std::error_code ec;
+    auto mx = Muxer::create(mc, [&out](span<const std::uint8_t> d) {
+        out.insert(out.end(), d.begin(), d.end());
+    }, ec);
+    if (!mx) { EXPECT(false, "TS 复用器创建"); return; }
+    StreamConfig sc;
+    sc.codec = Codec::h264;
+    const auto sid = mx->addStream(sc, ec);
+    if (!sid) { EXPECT(false, "addStream"); return; }
+    mx->write(*sid, FrameFlag::key, 0, 0,
+              span<const std::uint8_t>(kFrame264, sizeof kFrame264));
+    mx->flush();
+
+    bool found = false;
+    for (std::size_t i = 0; i + 188 <= out.size(); i += 188) {
+        const std::uint16_t pid = static_cast<std::uint16_t>(
+            ((out[i + 1] & 0x1F) << 8) | out[i + 2]);
+        if (pid != 0x1000) { continue; }
+        std::size_t off = 4;
+        const std::uint8_t afc = (out[i + 3] >> 4) & 0x03;
+        if ((afc & 0x02) != 0) { off += 1 + out[i + off]; }
+        const std::uint8_t* sec = out.data() + i + off + 1;   // +1 pointer_field
+        const std::uint16_t pcr = static_cast<std::uint16_t>(
+            ((sec[8] & 0x1F) << 8) | sec[9]);
+        EXPECT(pcr == 0x1FFF, "不发 PCR 就不该声明 PCR 载体（曾指向视频 PID）");
+        found = true;
+        break;
+    }
+    EXPECT(found, "应找到 PMT 包");
+}
+
 } // namespace
 
 int main()
@@ -383,6 +569,10 @@ int main()
     test_max_buffered_zero_means_unlimited();
     test_ps_streamid_exhausted();
     test_psi_period_time_based();
+    test_pack_header_layout();
+    test_no_timestamp_not_faked();
+    test_addstream_id_validation();
+    test_pmt_pcr_pid_is_null();
     if (g_fail == 0) {
         std::printf("全部通过\n");
         return 0;

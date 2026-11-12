@@ -69,10 +69,10 @@ auto mx = Muxer::create(cfg,
 
 StreamConfig sc;
 sc.codec = Codec::h264;
-int sid = -1;
-mx->addStream(sc, sid);
+auto sid = mx->addStream(sc, ec);          // 成功返回流索引，失败 nullopt
+if (!sid) { /* ec 说明原因 */ }
 
-mx->write(sid, FrameFlag::key, pts, dts, annexb_frame);   // 一帧一次
+mx->write(*sid, FrameFlag::key, pts, dts, annexb_frame);   // 一帧一次
 mx->flush();
 ```
 

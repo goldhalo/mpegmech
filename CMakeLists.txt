@@ -24,6 +24,10 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# GNUInstallDirs 必须在 target 定义之前包含：INSTALL_INTERFACE 要用
+# ${CMAKE_INSTALL_INCLUDEDIR}，发行版自定义安装目录时导出目标才不会指错。
+include(GNUInstallDirs)
+
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -54,7 +58,7 @@ endif()
 # ---------------------------------------------------------------------------
 # 1. 选项
 # ---------------------------------------------------------------------------
-option(MPEGMECH_BUILD_TESTS      "构建单元测试" ON)
+option(MPEGMECH_BUILD_TESTS      "构建单元测试" ${MPEGMECH_TOP_LEVEL})
 option(MPEGMECH_BUILD_EXAMPLES   "构建示例程序" OFF)
 option(MPEGMECH_WARNINGS_AS_ERRORS "把编译告警当错误（CI 用）" OFF)
 
@@ -83,7 +87,7 @@ set_target_properties(mpegmech PROPERTIES
 target_include_directories(mpegmech
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
 target_compile_features(mpegmech PUBLIC cxx_std_17)
@@ -136,13 +140,10 @@ if(MPEGMECH_BUILD_TESTS)
         target_include_directories(${test_name} PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/src")
         add_test(NAME ${test_name} COMMAND ${test_name})
+        # 素材缺失时测试返回 77（跳过），CTest 记为 Skipped 而不是 Passed，
+        # CI 摘要能区分"真过"与"跳过"。
+        set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
-
-    if(FALSE)
-        target_include_directories(mpegmech_ut PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/test")
-        add_test(NAME mpegmech_ut COMMAND mpegmech_ut)
-    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -157,7 +158,6 @@ endif()
 #  默认前缀：Linux -> /usr/local，Windows -> C:/Program Files/mpegmech
 #  （要换就 -DCMAKE_INSTALL_PREFIX=...）
 # ---------------------------------------------------------------------------
-include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 install(TARGETS mpegmech

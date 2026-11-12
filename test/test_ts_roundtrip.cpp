@@ -303,12 +303,17 @@ int main()
 {
     std::printf("=== TS 往返 ===\n");
 
+    // 所有小节都依赖素材：全部缺失时返回 77（CTest SKIP_RETURN_CODE），
+    // 不让"什么都没跑"伪装成 Passed。
+    bool ran = false;
+
     // ---- 1. H264 ----
     {
         const auto raw = read_file("test_h264_aud.h264");
         if (raw.empty()) {
             std::printf("跳过 H264（缺 /tmp/test_h264_aud.h264）\n");
         } else {
+            ran = true;
             const auto m = mux_to_ts(raw, Codec::h264);
             std::printf("H264 → TS: %zu 字节（%zu 包）\n", m.ts.size(), m.ts.size() / 188);
             EXPECT(m.ts.size() % 188 == 0, "TS 长度是 188 的整数倍");
@@ -328,6 +333,7 @@ int main()
         if (raw.empty()) {
             std::printf("跳过 H265（缺 /tmp/test_nob.h265）\n");
         } else {
+            ran = true;
             const auto m = mux_to_ts(raw, Codec::h265);
             std::printf("H265 → TS: %zu 字节（%zu 包）\n", m.ts.size(), m.ts.size() / 188);
             const auto got = demux_ts(m.ts, 777);
@@ -342,6 +348,7 @@ int main()
         if (v.empty() || a.empty()) {
             std::printf("跳过 AV（缺素材）\n");
         } else {
+            ran = true;
             const auto m = mux_to_ts(v, Codec::h264, a);
             std::printf("AV → TS: %zu 字节（%zu 包）\n", m.ts.size(), m.ts.size() / 188);
             if (std::FILE* f = create_out("out_av.ts")) {
@@ -398,6 +405,7 @@ int main()
     {
         const auto raw = read_file("test_h264_aud.h264");
         if (!raw.empty()) {
+            ran = true;
             auto m = mux_to_ts(raw, Codec::h264);
             // 丢掉前 1200 字节（超过 6 个 TS 包），模拟从中间开始收
             std::vector<std::uint8_t> cut(m.ts.begin() + 1200, m.ts.end());
@@ -425,6 +433,7 @@ int main()
         if (ff.empty()) {
             std::printf("跳过第三方 TS（缺 /tmp/ff_av.ts）\n");
         } else {
+            ran = true;
             std::vector<Rec> got;
             std::uint64_t    resyncs = 0, errors = 0;
             std::error_code  ec;
@@ -504,6 +513,10 @@ int main()
         }
     }
 
+    if (!ran) {
+        std::printf("跳过（全部小节缺素材，可用 MPEGMECH_TEST_DATA 指定目录）\n");
+        return 77;
+    }
     std::printf("\n%s（%d 个失败）\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

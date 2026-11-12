@@ -34,7 +34,7 @@ int main()
 {
     std::printf("=== H265 → PS 往返 ===\n");
     const auto raw = read_file("/tmp/test_nob.h265");
-    if (raw.empty()) { std::printf("跳过\n"); return 0; }
+    if (raw.empty()) { std::printf("跳过\n"); return 77; }   // CTest SKIP_RETURN_CODE
 
     std::error_code ec;
 

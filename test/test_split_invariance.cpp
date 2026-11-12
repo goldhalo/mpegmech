@@ -236,7 +236,7 @@ int main()
     const auto v = read_file("test_h264_aud.h264");
     if (v.empty()) {
         std::printf("跳过（缺 test_h264_aud.h264，可用 MPEGMECH_TEST_DATA 指定目录）\n");
-        return 0;
+        return 77;   // CTest SKIP_RETURN_CODE：记为 Skipped 而不是 Passed
     }
     const auto a = read_file("test.aac");
 

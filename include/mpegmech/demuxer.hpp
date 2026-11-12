@@ -23,6 +23,10 @@
 //      立即回到搜索态（计入 resyncs），而不是继续按 188 硬切。
 //  PS：找 `00 00 01 BA`。MPEG-2 的 pack_header 在每个 pack 起始，MPEG-1 兼容
 //      流同样有；命中前的内容计入 bytes_skipped。
+//      嗅探用 64 KiB 滑动窗口：PS 只在关键帧前发 PackHeader，大 GOP 流
+//      中途接入时第一个窗口里可能没有 BA，窗口向后滑动继续等（丢弃
+//      字节计入 bytes_skipped）；累计喂入达 1 MiB 仍认不出才返回
+//      unsupported_container。
 //
 //  ── 回调契约 ────────────────────────────────────────────────────────────────
 //  * `frame_cb` / `stream_cb` 在 `feed()` / `flush()` 的调用栈内**同步执行**，

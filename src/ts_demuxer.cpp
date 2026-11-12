@@ -370,13 +370,22 @@ void TsDemuxer::parse_pes(std::uint16_t pid, const std::uint8_t* payload,
         return;   // 没在收集，丢弃（从流中间接入时的首个残包）
     }
 
-    // PES_packet_length != 0 时可以先收完先出，不必等下一条 PUSI
-    if (acc.data.size() >= 6) {
+    // PES_packet_length != 0 时可以先收完先出，不必等下一条 PUSI。
+    //
+    // ★ 一个 TS 包的 payload 里可能首尾相接多条 PES（小音频 PES 常见，
+    //   PUSI 只标记包内第一条）：发完一条后剩余字节留在 acc 里继续解
+    //   下一条。以前 emit_pes 清空整个缓冲，后续 PES 被静默丢弃（M4）。
+    while (acc.active && acc.data.size() >= 6) {
+        if (acc.data[0] != 0 || acc.data[1] != 0 || acc.data[2] != 1) {
+            // 不是 PES 起始码：上一条 PES 尾巴的填充（0xFF 等），丢弃
+            acc.data.clear();
+            acc.active = false;
+            break;
+        }
         const std::size_t pes_len = static_cast<std::size_t>(
             (static_cast<std::uint16_t>(acc.data[4]) << 8) | acc.data[5]);
-        if (pes_len != 0 && acc.data.size() >= 6 + pes_len) {
-            emit_pes(pid, out);
-        }
+        if (pes_len == 0 || acc.data.size() < 6 + pes_len) { break; }
+        emit_pes(pid, out);   // 内部只抹掉消费的前缀，保留尾巴
     }
 }
 
@@ -445,8 +454,11 @@ void TsDemuxer::emit_pes(std::uint16_t pid, std::vector<Frame>& out)
         out.push_back(std::move(f));
     }
 
-    acc.active = false;
-    acc.data.clear();
+    // ★ 只抹掉消费的前缀：同包里可能还跟着下一条 PES（M4）。
+    //   不定长 PES（pes_len==0）的 avail 就是全部，等价于旧的 clear。
+    acc.data.erase(acc.data.begin(),
+                   acc.data.begin() + static_cast<std::ptrdiff_t>(avail));
+    acc.active = !acc.data.empty();
 }
 
 // =============================================================================
@@ -469,9 +481,10 @@ void TsDemuxer::discard_partial()
 
 void TsDemuxer::flush(std::vector<Frame>& out)
 {
-    // 把每个 PID 的残留都交出去（flush 之后流结束，剩下的半条 PES 也算一帧）
+    // 把每个 PID 的残留都交出去（flush 之后流结束，剩下的半条 PES 也算一帧）。
+    // 尾巴里可能有多条 PES（M4）：emit_pes 一次只消费一条，循环到空。
     for (auto& kv : m_pes) {
-        if (kv.second.active && !kv.second.data.empty()) {
+        while (kv.second.active && !kv.second.data.empty()) {
             emit_pes(kv.first, out);
         }
     }

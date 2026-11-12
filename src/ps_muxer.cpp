@@ -15,6 +15,8 @@
 
 #include "ts_muxer.hpp"   // crc32_mpeg2
 
+#include <mpegmech/types.hpp>   // kNoTimestamp
+
 #include <cstring>
 #include <vector>
 #include <cstddef>
@@ -73,11 +75,16 @@ void build_pack_header(Bytes& out, std::int64_t scr_90k, std::uint32_t mux_rate)
     out.push_back(static_cast<std::uint8_t>((base >> 20) & 0xFF));
     out.push_back(static_cast<std::uint8_t>(((base >> 12) & 0xF8) | 0x04 | ((base >> 13) & 0x03)));
     out.push_back(static_cast<std::uint8_t>((base >> 5) & 0xFF));
-    out.push_back(static_cast<std::uint8_t>(((base << 3) & 0xF8) | 0x04 | 0x03));
-    out.push_back(0x01);                                   // SCR extension 低 8 位
+    out.push_back(static_cast<std::uint8_t>(((base << 3) & 0xF8) | 0x04));
+    out.push_back(0x01);                                   // SCR extension 低 7 位 + marker
+    // ★ extension 高 2 位（byte4 的 bits 1..0）必须是 0：以前 | 0x03 把它们
+    //   置成 11，extension = 384，超出合法范围 0..299（设计文档承诺的是 0）。
 
     // mux_rate：22 位，单位 50 bytes/s
-    out.push_back(static_cast<std::uint8_t>(0x03 | ((mux_rate >> 15) & 0x7F)));
+    // ★ 首字节布局是 rate[21..15] 占 bits 7..1、bit0 = marker 1。
+    //   以前写 0x03 | ((rate>>15)&0x7F)：高 7 位错放进 bits 6..0 且强制
+    //   bit1=1，对端解出的码率约减半。
+    out.push_back(static_cast<std::uint8_t>((((mux_rate >> 15) & 0x7F) << 1) | 0x01));
     out.push_back(static_cast<std::uint8_t>((mux_rate >> 7) & 0xFF));
     out.push_back(static_cast<std::uint8_t>(((mux_rate << 1) & 0xFE) | 0x01));
 
@@ -92,10 +99,10 @@ void build_system_header(Bytes& out, std::uint32_t mux_rate,
                          const std::vector<SystemStreamEntry>& streams)
 {
     // ISO/IEC 13818-1 §6.2.2 的 SystemHeader 是**位级布局**：
-    //   固定部分 45 位（marker/rate_bound/marker/audio_bound/fixed/CSPS/
-    //   video_bound/restriction/reserved），之后每条流 24 位
-    //   （stream_id 8 + '11' 2 + scale 1 + bound 13）。
-    // 45 不是 8 的倍数 —— 逐字节 push_back 一定写错（以前的实现就是这样：
+    //   固定部分 48 位（marker/rate_bound/marker/audio_bound/fixed/CSPS/
+    //   audio_lock/video_lock/marker/video_bound/restriction/reserved），
+    //   之后每条流 24 位（stream_id 8 + '11' 2 + scale 1 + bound 13）。
+    // 48 不是 8 的倍数 —— 逐字节 push_back 一定写错（以前的实现就是这样：
     // audio_bound/video_bound 位置全错，只是多数解码器不读 SystemHeader 才没暴露）。
     struct BitWriter {
         Bytes         buf;
@@ -136,6 +143,11 @@ void build_system_header(Bytes& out, std::uint32_t mux_rate,
     bw.put(audio_n & 0x3Fu, 6);                   // audio_bound
     bw.put(1, 1);                                 // fixed_flag
     bw.put(0, 1);                                 // CSPS_flag
+    // ★ CSPS_flag 之后还有 3 位（以前漏了，video_bound 及后续所有字段
+    //   整体错位 3 bit，严格解析器会判非法）：
+    bw.put(1, 1);                                 // system_audio_lock_flag
+    bw.put(1, 1);                                 // system_video_lock_flag
+    bw.put(1, 1);                                 // marker_bit
     bw.put(video_n & 0x1Fu, 5);                   // video_bound
     bw.put(1, 1);                                 // packet_rate_restriction_flag
     bw.put(0x7Fu, 7);                             // reserved_bits（全 1）
@@ -233,9 +245,13 @@ void build_pes_header(Bytes& out, std::uint8_t stream_id,
     out.push_back(0x01);
     out.push_back(stream_id);
 
-    const bool has_dts = (dts != pts);
+    // ★ kNoTimestamp 表示"无时间戳"：PTS_DTS_flags 写 00、不写 5 字节时间戳。
+    //   以前无条件写 PTS，INT64_MIN 被掩码成 0x1FFFFFFFF（33 bit 全 1，
+    //   ≈26.5 小时）——一个"看起来合法"的假时间戳，下游时间轴直接错乱。
+    const bool has_pts = (pts != kNoTimestamp);
+    const bool has_dts = has_pts && (dts != kNoTimestamp) && (dts != pts);
     // PES_packet_length = 3（flags 那三字节）+ 5（PTS）+ (5 DTS) + payload
-    const std::size_t hdr_after_len = 3 + 5 + (has_dts ? 5 : 0);
+    const std::size_t hdr_after_len = 3 + (has_pts ? 5 : 0) + (has_dts ? 5 : 0);
     if (explicit_len) {
         const std::size_t total = hdr_after_len + payload_len;
         put16(out, static_cast<std::uint16_t>(total > 0xFFFF ? 0 : total));
@@ -244,10 +260,12 @@ void build_pes_header(Bytes& out, std::uint8_t stream_id,
     }
 
     out.push_back(0x80);                                   // '10' + PES_scrambling=0
-    out.push_back(has_dts ? 0xC0 : 0x80);                  // PTS_DTS_flags
-    out.push_back(static_cast<std::uint8_t>(5 + (has_dts ? 5 : 0)));
+    out.push_back(has_dts ? 0xC0 : (has_pts ? 0x80 : 0x00));   // PTS_DTS_flags
+    out.push_back(static_cast<std::uint8_t>((has_pts ? 5 : 0) + (has_dts ? 5 : 0)));
 
-    put_timestamp(out, has_dts ? 0x03 : 0x02, pts);
+    if (has_pts) {
+        put_timestamp(out, has_dts ? 0x03 : 0x02, pts);
+    }
     if (has_dts) {
         put_timestamp(out, 0x01, dts);
     }

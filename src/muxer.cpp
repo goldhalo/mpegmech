@@ -22,9 +22,11 @@ namespace mpegmech {
 
 namespace detail {
 
-/// 视频码率未知时的默认值（bits/s）。PS 的 SystemHeader/PackHeader 要用。
-/// 32 Mbps 足够覆盖 4K，对带宽估算没有实际影响（只是个声明值）。
-constexpr std::uint32_t kDefaultMuxRate = 32u * 1000u * 1000u / 8u;
+/// 视频码率未知时的默认值，**单位 50 bytes/s**（PS PackHeader/SystemHeader
+/// 的 rate 字段单位）。32 Mbps = 4,000,000 bytes/s = 80000 个单位。
+/// 以前直接写 32e6/8（bytes/s）当 50 bytes/s 用，声明码率被放大 50 倍。
+/// 只是个声明值，对带宽估算没有实际影响。
+constexpr std::uint32_t kDefaultMuxRate = 32u * 1000u * 1000u / 8u / 50u;
 
 } // namespace detail
 
@@ -65,7 +67,6 @@ public:
     /// 解码器会按旧表继续解释 PID，新加的流永远解不出来。
     std::uint8_t psi_version = 0;
     std::uint64_t frames_since_psi = 0;
-    std::uint16_t pcr_pid = 0;
     bool          ts_psi_sent_once = false;
     /// 上次发 PAT/PMT 时的 PTS（kNoTimestamp = 该流还没带过 PTS）。
     std::int64_t  last_psi_pts = kNoTimestamp;
@@ -108,9 +109,11 @@ public:
         for (const auto& s : streams) {
             es.push_back({stream_type_of(s.cfg.codec), s.pid});
         }
+        // ★ PCR_PID 写 0x1FFF（无 PCR）：本库不发送 PCR（见 muxer.hpp 文件头），
+        //   以前却把 PCR_PID 指向视频 PID——"声明了 PCR 载体却不发 PCR"
+        //   对严格解码器/GB28181 平台是协议不一致。PCR 落地后再改回。
         detail::build_pmt(buf, cfg.program_number, cfg.pmt_pid,
-                          pcr_pid != 0 ? pcr_pid : (es.empty() ? 0 : es[0].elementary_pid),
-                          es, psi_version & 0x1F, pmt_cc);
+                          0x1FFF, es, psi_version & 0x1F, pmt_cc);
 
         ++stats.psi_sent;
         frames_since_psi = 0;
@@ -176,8 +179,34 @@ public:
         // 这是**调用方**传错了时间戳（L1），不是流数据坏了（L2）——
         // 按 error.hpp 的分级应当返回 invalid_argument：调用方看到 malformed
         // 会去怀疑输入数据，而真正该改的是它自己的时间轴。
-        if (st.has_pts && pts < st.last_pts && !cfg.allow_pts_rewind) {
+        // kNoTimestamp 表示"无时间戳"，不参与比较。
+        if (st.has_pts && pts != kNoTimestamp && pts < st.last_pts &&
+            !cfg.allow_pts_rewind) {
             return make_error_code(MpegErrc::invalid_argument);
+        }
+
+        // ---- PS 超长预检 ----
+        //
+        // ★ 必须在 emit_ps_headers() **之前**：以前先写 pack/system/PSM 再查
+        //   超长，拒收返回后这些头留在 buf 里，下一次成功 write 会连同新头
+        //   一起 emit —— 关键帧场景下输出连续两套 pack header。
+        //
+        //   PS 里 PES_packet_length 是 16 位，而 PS **没有**"不定长"这个逃生口
+        //   （不定长是 TS 的用法，靠 PUSI + 188 包边界分界；ffmpeg 对 PS 里的
+        //   length=0 直接报 "could not find codec parameters"）。1080p 的 IDR
+        //   普遍 50~200 KB，超过 65535 是常态而不是例外 —— 必须在这里拦住。
+        std::size_t payload_len = es.size();
+        if (st.add_adts) {
+            payload_len += 7;
+        }
+        const bool has_pts = (pts != kNoTimestamp);
+        const bool has_dts = has_pts && (dts != kNoTimestamp) && (dts != pts);
+        if (cfg.container == Container::ps) {
+            const std::size_t hdr = 3 + (has_pts ? 5 : 0) + (has_dts ? 5 : 0);
+            if (hdr + payload_len > 0xFFFF) {
+                ++stats.oversize_drops;
+                return make_error_code(MpegErrc::invalid_argument);
+            }
         }
 
         // ---- 容器相关的头部 ----
@@ -220,26 +249,6 @@ public:
         //   它不接受 PS 里的不定长 PES（不定长是 TS 的用法，那边靠 PUSI
         //   和 188 包边界分界，PS 没有这个机制）。
         // ---- 组装 PES ----
-        std::size_t payload_len = es.size();
-        if (st.add_adts) {
-            payload_len += 7;
-        }
-
-        // ★ PS 里 PES_packet_length 是 16 位，而 PS **没有**"不定长"这个逃生口
-        //   （不定长是 TS 的用法，靠 PUSI + 188 包边界分界；ffmpeg 对 PS 里的
-        //   length=0 直接报 "could not find codec parameters"）。
-        //
-        //   以前超长时静默写 0：产出的流看起来正常，实际**整帧解不出来**，
-        //   而且 write() 返回值也不告诉调用方。1080p 的 IDR 普遍 50~200 KB，
-        //   超过 65535 是常态而不是例外 —— 必须在这里拦住。
-        if (cfg.container == Container::ps) {
-            const std::size_t hdr = 3 + 5 + ((dts != pts) ? 5 : 0);
-            if (hdr + payload_len > 0xFFFF) {
-                ++stats.oversize_drops;
-                return make_error_code(MpegErrc::invalid_argument);
-            }
-        }
-
         std::vector<std::uint8_t> pes;
         detail::build_pes_header(pes, st.stream_id, pts, dts, payload_len,
                                  /*explicit_len=*/true);
@@ -259,8 +268,10 @@ public:
                                      /*pusi=*/true, st.cc);
         }
 
-        st.last_pts = pts;
-        st.has_pts  = true;
+        if (pts != kNoTimestamp) {
+            st.last_pts = pts;
+            st.has_pts  = true;
+        }
 
         ++stats.frames_in;
         stats.bytes_in += es.size();
@@ -299,7 +310,9 @@ public:
         // 显式指定的 PID / stream_id 不能重复，也不能占用保留值。
         if (cfg.container == Container::ts) {
             if (sc.pid != 0) {
-                if (sc.pid == cfg.pmt_pid || sc.pid == 0x1FFF) {
+                // 合法范围 [0x0010, 0x1FFE]：0x0000 是 PAT、0x0001..0x000F 保留、
+                // 0x1FFF 是 NULL 包；再避开本节目的 PMT PID。
+                if (sc.pid < 0x0010 || sc.pid > 0x1FFE || sc.pid == cfg.pmt_pid) {
                     return make_error_code(MpegErrc::invalid_argument);
                 }
                 for (const auto& s : streams) {
@@ -309,6 +322,15 @@ public:
                 }
             }
         } else if (sc.stream_id != 0) {
+            // ★ 显式 stream_id 必须在规范允许的集合里：以前只查重复，传
+            //   0xBA 会让 PES 起始码变成 pack header，流直接损坏。
+            const std::uint8_t id = sc.stream_id;
+            const bool valid_id = (id == 0xBD) ||                  // private_stream_1
+                                  (id >= 0xC0 && id <= 0xDF) ||    // 音频
+                                  (id >= 0xE0 && id <= 0xEF);      // 视频
+            if (!valid_id) {
+                return make_error_code(MpegErrc::invalid_argument);
+            }
             for (const auto& s : streams) {
                 if (s.stream_id == sc.stream_id) {
                     return make_error_code(MpegErrc::invalid_argument);
@@ -363,13 +385,19 @@ public:
             if (sc.pid != 0) {
                 st.pid = sc.pid;
             } else {
+                // ★ 自动分配也要避开 PMT PID：以前只查已有流，用户把
+                //   pmt_pid 设到 0x0100 段时首条视频 PID 会与 PMT 撞车。
                 std::uint16_t base = isVideo(sc.codec) ? 0x0100 : 0x0110;
                 bool taken = true;
                 while (taken) {
-                    taken = false;
-                    for (const auto& e : streams) {
-                        if (e.pid == base) { ++base; taken = true; break; }
+                    if (base > 0x1FFE) {
+                        return make_error_code(MpegErrc::capacity_exceeded);
                     }
+                    taken = (base == cfg.pmt_pid);
+                    for (const auto& e : streams) {
+                        if (e.pid == base) { taken = true; break; }
+                    }
+                    if (taken) { ++base; }
                 }
                 st.pid = base;
             }
@@ -381,11 +409,6 @@ public:
         // 流表已变化：PSI 版本号 +1（5 位循环），下次发送 PAT/PMT/PSM 时
         // 解码器才会重新加载。不递增时晚加的流对端永远看不到。
         psi_version = static_cast<std::uint8_t>((psi_version + 1) & 0x1F);
-
-        // TS：第一条视频流默认当 PCR 载体
-        if (cfg.container == Container::ts && pcr_pid == 0 && isVideo(sc.codec)) {
-            pcr_pid = streams.back().pid;
-        }
         return {};
     }
 };
